@@ -1,0 +1,164 @@
+name: Reusable Docker Build & GitOps Update
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        type: string
+        required: true
+        description: "The directory containing the Dockerfile (e.g., frontend)"
+      manifest_path:
+        type: string
+        required: true
+        description: "Path to the Kubernetes manifest in the GitOps repo"
+      image_yaml_path:
+        type: string
+        required: true
+        description: "yq path to update the image string"
+      registry_host:
+        type: string
+        required: false
+        description: 'Defaults to github.server_url without protocol'
+      image_name:
+        type: string
+        required: false
+        description: 'Defaults to $REGISTRY_HOST/$REPO_LOWER-$WORKING_DIR'
+      image_tag:
+        type: string
+        required: false
+        description: 'Defaults to 1.0.$(date +%Y%m%d)'
+      clone_url:
+        type: string
+        required: false
+        description: 'Defaults to kluster.git with injected OAuth token'
+    secrets:
+      REGISTRY_TOKEN:
+        required: true
+      GIT_TOKEN:
+        required: true
+
+jobs:
+  build:
+    name: Build Docker Image
+    runs-on: docker
+    permissions:
+      contents: read
+      packages: write
+    container:
+      env:
+        DOCKER_HOST: tcp://docker-in-docker:2375
+
+    outputs:
+      registry_host: ${{ steps.vars.outputs.registry_host }}
+      image_tag: ${{ steps.vars.outputs.image_tag }}
+      image_name: ${{ steps.vars.outputs.image_name }}
+
+    steps:
+      - name: Install Docker CLI
+        run: |
+          apt-get update && apt-get install -y ca-certificates curl
+          curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian bullseye stable" > /etc/apt/sources.list.d/docker.list
+          apt-get update && apt-get install -y docker-ce-cli
+    
+      - name: Checkout code
+        uses: actions/checkout@v7
+      
+      - name: Define Image variables
+        id: vars
+        run: |
+          # 1. Registry Host
+          if [ -n "${{ inputs.registry_host }}" ]; then
+            REGISTRY_HOST="${{ inputs.registry_host }}"
+          else
+            REGISTRY_HOST=$(echo "${{ github.server_url }}" | sed -e 's|^[^/]*//||')
+          fi
+
+          # 2. Image Name
+          if [ -n "${{ inputs.image_name }}" ]; then
+            IMAGE_NAME="${{ inputs.image_name }}"
+          else
+            REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+            # Strips leading ./ from working_directory if present for cleaner names
+            CLEAN_DIR=$(echo "${{ inputs.working_directory }}" | sed 's/^\.\///')
+            IMAGE_NAME="$REGISTRY_HOST/$REPO_LOWER-$CLEAN_DIR"
+          fi
+
+          # 3. Image Tag
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            TAG="${{ inputs.image_tag }}"
+          else
+            TAG_DATE=$(date +%Y%m%d)
+            TAG="1.0.$TAG_DATE"
+          fi
+
+          echo "registry_host=$REGISTRY_HOST" >> $GITHUB_OUTPUT
+          echo "image_name=$IMAGE_NAME" >> $GITHUB_OUTPUT
+          echo "image_tag=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Build and Push
+        run: |
+          REGISTRY_HOST="${{ steps.vars.outputs.registry_host }}"
+          IMAGE_NAME="${{ steps.vars.outputs.image_name }}"
+          TAG="${{ steps.vars.outputs.image_tag }}"
+          WORKING_DIRECTORY="${{ inputs.working_directory }}"
+
+          echo "Logging into $REGISTRY_HOST..."
+          echo "${{ secrets.REGISTRY_TOKEN }}" | docker login "$REGISTRY_HOST" -u "${{ github.actor }}" --password-stdin
+
+          echo "Building Docker Image: $IMAGE_NAME with tag $TAG"
+          docker build $WORKING_DIRECTORY \
+            --file $WORKING_DIRECTORY/Dockerfile \
+            --tag "$IMAGE_NAME:latest" \
+            --tag "$IMAGE_NAME:$TAG" \
+            --push
+
+  update-gitops:
+    name: Update GitOps Manifest
+    needs: build
+    runs-on: docker
+    steps:
+      - name: Install Git and yq
+        run: |
+          apt-get update && apt-get install -y git curl
+          curl -sL https://github.com/mikefarah/yq/releases/download/v4.44.1/yq_linux_amd64 -o /usr/bin/yq
+          chmod +x /usr/bin/yq
+
+      - name: Checkout GitOps Repo and Update Tag
+        env:
+          NEW_TAG: ${{ needs.build.outputs.image_tag }}
+          IMAGE_NAME: ${{ needs.build.outputs.image_name }}
+          REGISTRY_HOST: ${{ needs.build.outputs.registry_host }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+        run: |
+          git config --global user.name "Forgejo Actions Bot"
+          git config --global user.email "actions@homelab.local"
+
+          # 4. Clone URL
+          if [ -n "${{ inputs.clone_url }}" ]; then
+            CLONE_URL="${{ inputs.clone_url }}"
+          else
+            CLONE_URL="http://oauth2:${GIT_TOKEN}@${REGISTRY_HOST}/${REPO_OWNER}/kluster.git"
+          fi
+
+          git clone "$CLONE_URL"
+          cd kluster
+
+          MANIFEST_PATH="${{ inputs.manifest_path }}"
+          
+          if [ ! -f "$MANIFEST_PATH" ]; then
+            echo "Error: Manifest file not found at $MANIFEST_PATH"
+            exit 1
+          fi
+          
+          # Note: Bash expansion used here instead of single quotes so the yq path evaluates correctly
+          yq -i "${{ inputs.image_yaml_path }} = env(IMAGE_NAME) + \":\" + env(NEW_TAG)" "$MANIFEST_PATH"
+
+          if git diff --quiet; then
+            echo "No changes detected in manifest. Skipping commit."
+          else
+            git add "$MANIFEST_PATH"
+            git commit -m "chore(gitops): auto-update $IMAGE_NAME image tag to $NEW_TAG"
+            git push origin master
+          fi
