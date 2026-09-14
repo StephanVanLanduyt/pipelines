@@ -1,0 +1,122 @@
+name: Reusable Docker Build & GitOps Update
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        type: string
+        required: true
+        description: "The directory containing the Dockerfile (e.g., frontend)"
+      manifest_path:
+        type: string
+        required: true
+        description: "Path to the Kubernetes manifest in the GitOps repo"
+      image_yaml_path:
+        type: string
+        required: true
+        description: "yq path to update the image string"
+      registry_host:
+        type: string
+        required: false
+        description: 'Defaults to github.server_url without protocol'
+      image_name:
+        type: string
+        required: false
+        description: 'Defaults to $REGISTRY_HOST/$REPO_LOWER-$WORKING_DIR'
+      image_tag:
+        type: string
+        required: false
+        description: 'Defaults to 1.0.$(date +%Y%m%d)'
+      clone_url:
+        type: string
+        required: false
+        description: 'Defaults to kluster.git with injected OAuth token'
+    secrets:
+      REGISTRY_TOKEN:
+        required: true
+      GIT_TOKEN:
+        required: true
+
+jobs:
+  vars:
+    name: Define Input Variables
+    runs-on: docker
+    
+    outputs:
+      registry_host: ${{ steps.vars.outputs.registry_host }}
+      image_name: ${{ steps.vars.outputs.image_name }}
+      image_tag: ${{ steps.vars.outputs.image_tag }}
+      clone_url: ${{ steps.vars.outputs.clone_url }}
+
+    steps:
+      - name: Define Input Variables
+        id: vars
+        run: |
+          if [ -n "${{ inputs.registry_host }}" ]; then
+            REGISTRY_HOST="${{ inputs.registry_host }}"
+          else
+            REGISTRY_HOST=$(echo "${{ github.server_url }}" | sed -e 's|^[^/]*//||')
+          fi
+
+          if [ -n "${{ inputs.image_name }}" ]; then
+            IMAGE_NAME="${{ inputs.image_name }}"
+          else
+            REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+            RAW_DIR="${{ inputs.working_directory }}"
+            
+            if [ "$RAW_DIR" = "." ] || [ "$RAW_DIR" = "./" ] || [ "$RAW_DIR" = '.'' ] || [ "$RAW_DIR" = './'' ] || [ -z "$RAW_DIR" ]; then
+              IMAGE_NAME="$REGISTRY_HOST/$REPO_LOWER"
+            else
+              echo "$RAW_DIR"
+              CLEAN_DIR=$(echo "$RAW_DIR" | sed -e 's|^\./||' -e 's|/$||' | tr '/' '-')
+              IMAGE_NAME="$REGISTRY_HOST/$REPO_LOWER-$CLEAN_DIR"
+            fi
+          fi
+
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            TAG="${{ inputs.image_tag }}"
+          else
+            TAG_DATE=$(date +%Y%m%d)
+            TAG="1.0.$TAG_DATE"
+          fi
+
+          if [ -n "${{ inputs.clone_url }}" ]; then
+            CLONE_URL="${{ inputs.clone_url }}"
+          else
+            CLONE_URL="${REGISTRY_HOST}/${{ github.repository_owner }}/kluster.git"
+          fi
+
+          echo "registry_host=$REGISTRY_HOST" >> $FORGEJO_OUTPUT
+          echo "image_name=$IMAGE_NAME" >> $FORGEJO_OUTPUT
+          echo "image_tag=$TAG" >> $FORGEJO_OUTPUT
+          echo "clone_url=$CLONE_URL" >> $FORGEJO_OUTPUT
+
+  build:
+    name: Build Docker Image
+    permissions:
+      contents: read
+      packages: write
+    needs: vars
+    uses: http://192.168.1.4:23000/StephanVanLanduyt/pipelines/.forgejo/workflows/build-docker.yaml@master
+    with:
+      working_directory: ${{ inputs.working_directory }}
+      registry_host: ${{ needs.vars.outputs.registry_host }}
+      image_name: ${{ needs.vars.outputs.image_name }}
+      image_tag: ${{ needs.vars.outputs.image_tag }}
+      registry_username: ${{ github.actor }}
+    secrets:
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        
+  update-gitops:
+    name: Update GitOps Manifest
+    needs: [vars, build]
+    uses: http://192.168.1.4:23000/StephanVanLanduyt/pipelines/.forgejo/workflows/update-gitops.yaml@master
+    with:
+      manifest_path: ${{ inputs.manifest_path }}
+      image_yaml_path: ${{ inputs.image_yaml_path }}
+      image_name: ${{ needs.vars.outputs.image_name }}
+      new_tag: ${{ needs.vars.outputs.image_tag }}
+      clone_url: ${{ needs.vars.outputs.clone_url }}
+    secrets:
+      GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+    
