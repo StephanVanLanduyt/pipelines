@@ -79,9 +79,15 @@ jobs:
             IMAGE_NAME="${{ inputs.image_name }}"
           else
             REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-            # Strips leading ./ from working_directory if present for cleaner names
-            CLEAN_DIR=$(echo "${{ inputs.working_directory }}" | sed 's/^\.\///')
-            IMAGE_NAME="$REGISTRY_HOST/$REPO_LOWER-$CLEAN_DIR"
+            RAW_DIR="${{ inputs.working_directory }}"
+            
+            if [ "$RAW_DIR" = "." ] || [ "$RAW_DIR" = "./" ] || [ "$RAW_DIR" = '.'' ] || [ "$RAW_DIR" = './'' ] || [ -z "$RAW_DIR" ]; then
+              IMAGE_NAME="$REGISTRY_HOST/$REPO_LOWER"
+            else
+              echo "$RAW_DIR"
+              CLEAN_DIR=$(echo "$RAW_DIR" | sed -e 's|^\./||' -e 's|/$||' | tr '/' '-')
+              IMAGE_NAME="$REGISTRY_HOST/$REPO_LOWER-$CLEAN_DIR"
+            fi
           fi
 
           # 3. Image Tag
