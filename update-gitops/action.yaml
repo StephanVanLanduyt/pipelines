@@ -1,55 +1,132 @@
-name: 'Update GitOps Manifest'
-description: 'Clones the GitOps repo, updates image tag with yq, and pushes'
+name: "Update GitOps Manifest"
+description: "Clones the GitOps repository, updates one or more image tags with yq, and pushes the changes"
 
 inputs:
   manifest_path:
+    description: "Comma-separated manifest paths"
     required: true
+
   image_yaml_path:
+    description: "Comma-separated yq paths matching manifest_path entries"
     required: true
+
   image_name:
+    description: "Container image name"
     required: true
+
   new_tag:
+    description: "New image tag"
     required: true
+
   clone_url:
+    description: "GitOps repository URL without credentials"
     required: true
+
   git_token:
+    description: "Token used to clone and push to the GitOps repository"
     required: true
 
 runs:
   using: "composite"
+
   steps:
-    - name: Install Git & yq CLI
+    - name: Install Git and yq CLI
       shell: bash
       run: |
-        apt-get update && apt-get install -y git curl
-        ARCH=$(dpkg --print-architecture)
-        curl -sL "https://github.com/mikefarah/yq/releases/download/v4.44.1/yq_linux_${ARCH}" -o /usr/bin/yq
-        chmod +x /usr/bin/yq
+        set -euo pipefail
 
-    - name: Checkout GitOps Repo and Update Tag
+        apt-get update
+        apt-get install -y git curl
+
+        ARCH="$(dpkg --print-architecture)"
+
+        curl -fsSL \
+          "https://github.com/mikefarah/yq/releases/download/v4.44.1/yq_linux_${ARCH}" \
+          -o /usr/local/bin/yq
+
+        chmod +x /usr/local/bin/yq
+
+        git --version
+        yq --version
+
+    - name: Checkout GitOps repository and update image tags
       shell: bash
+      env:
+        MANIFEST_PATHS: ${{ inputs.manifest_path }}
+        IMAGE_YAML_PATHS: ${{ inputs.image_yaml_path }}
+        IMAGE_NAME: ${{ inputs.image_name }}
+        NEW_TAG: ${{ inputs.new_tag }}
+        CLONE_URL: ${{ inputs.clone_url }}
+        GIT_TOKEN: ${{ inputs.git_token }}
       run: |
-          git config --global user.name "Forgejo Actions Bot"
-          git config --global user.email "actions@homelab.local"
+        set -euo pipefail
 
-          CLONE_URL="http://oauth2:${{ inputs.git_token }}@${{ inputs.clone_url }}"
+        git config --global user.name "Forgejo Actions Bot"
+        git config --global user.email "forgejo-actions@localhost"
 
-          git clone "$CLONE_URL"
-          cd kluster
+        CLONE_URL_WITH_TOKEN="http://oauth2:${GIT_TOKEN}@${CLONE_URL}"
 
-          MANIFEST_PATH="${{ inputs.manifest_path }}"
-          
+        git clone "$CLONE_URL_WITH_TOKEN" kluster
+        cd kluster
+
+        # Convert comma-separated inputs into Bash arrays.
+        IFS=',' read -r -a MANIFEST_ARRAY <<< "$MANIFEST_PATHS"
+        IFS=',' read -r -a IMAGE_YAML_ARRAY <<< "$IMAGE_YAML_PATHS"
+
+        if [ "${#MANIFEST_ARRAY[@]}" -ne "${#IMAGE_YAML_ARRAY[@]}" ]; then
+          echo "Error: manifest_path and image_yaml_path must contain the same number of comma-separated values"
+          echo "manifest_path entries: ${#MANIFEST_ARRAY[@]}"
+          echo "image_yaml_path entries: ${#IMAGE_YAML_ARRAY[@]}"
+          exit 1
+        fi
+
+        if [ "${#MANIFEST_ARRAY[@]}" -eq 0 ]; then
+          echo "Error: No manifest paths were provided"
+          exit 1
+        fi
+
+        IMAGE_VALUE="${IMAGE_NAME}:${NEW_TAG}"
+        export IMAGE_VALUE
+
+        CHANGES_DETECTED=false
+
+        for INDEX in "${!MANIFEST_ARRAY[@]}"; do
+          MANIFEST_PATH="$(echo "${MANIFEST_ARRAY[$INDEX]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          IMAGE_YAML_PATH="$(echo "${IMAGE_YAML_ARRAY[$INDEX]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+          if [ -z "$MANIFEST_PATH" ] || [ -z "$IMAGE_YAML_PATH" ]; then
+            echo "Error: Empty manifest path or yq path at index $INDEX"
+            exit 1
+          fi
+
           if [ ! -f "$MANIFEST_PATH" ]; then
             echo "Error: Manifest file not found at $MANIFEST_PATH"
             exit 1
           fi
-          
-          yq -i "${{ inputs.image_yaml_path }} = \"${{ inputs.image_name }}:${{ inputs.new_tag }}\"" "$MANIFEST_PATH"
 
-          if git diff --quiet; then
-            echo "No changes detected in manifest. Skipping commit."
-          else
-            git add "$MANIFEST_PATH"
-            git commit -m "chore(gitops): auto-update ${{ inputs.image_name }} image tag to ${{ inputs.new_tag }}"
-            git push origin master
-          fi
+          echo "Updating:"
+          echo "  Manifest: $MANIFEST_PATH"
+          echo "  YAML path: $IMAGE_YAML_PATH"
+          echo "  Image: $IMAGE_VALUE"
+
+          # strenv avoids problems with special characters in the image value.
+          yq -i \
+            "${IMAGE_YAML_PATH} = strenv(IMAGE_VALUE)" \
+            "$MANIFEST_PATH"
+
+          CHANGES_DETECTED=true
+        done
+
+        if git diff --quiet; then
+          echo "No changes detected in manifests. Skipping commit."
+          exit 0
+        fi
+
+        git diff --stat
+
+        git add -- "${MANIFEST_ARRAY[@]}"
+
+        git commit \
+          -m "chore(gitops): update ${IMAGE_NAME} image tag to ${NEW_TAG}"
+
+        git push origin master
