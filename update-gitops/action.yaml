@@ -1,5 +1,5 @@
 name: "Update GitOps Manifest"
-description: "Clones the GitOps repository, updates one or more image tags with yq, and pushes the changes"
+description: "Clones the GitOps repository, updates one or more image tags (optionally pinned with @sha256 digest) using yq, and pushes the changes"
 
 inputs:
   manifest_path:
@@ -17,6 +17,11 @@ inputs:
   new_tag:
     description: "New image tag"
     required: true
+
+  image_digest:
+    description: "Optional OCI manifest digest (sha256:... or hex) appended as @sha256:..."
+    required: false
+    default: ""
 
   clone_url:
     description: "GitOps repository URL without credentials"
@@ -36,7 +41,7 @@ runs:
         set -euo pipefail
 
         apt-get update
-        apt-get install -y git curl
+        apt-get install -y --no-install-recommends git curl ca-certificates
 
         ARCH="$(dpkg --print-architecture)"
 
@@ -56,20 +61,32 @@ runs:
         IMAGE_YAML_PATHS: ${{ inputs.image_yaml_path }}
         IMAGE_NAME: ${{ inputs.image_name }}
         NEW_TAG: ${{ inputs.new_tag }}
+        IMAGE_DIGEST: ${{ inputs.image_digest }}
         CLONE_URL: ${{ inputs.clone_url }}
         GIT_TOKEN: ${{ inputs.git_token }}
       run: |
         set -euo pipefail
 
+        trim() {
+          local s="$1"
+          s="${s#"${s%%[![:space:]]*}"}"
+          s="${s%"${s##*[![:space:]]}"}"
+          printf '%s' "$s"
+        }
+
+        CLEAN_CLONE_URL="${CLONE_URL#http://}"
+        CLEAN_CLONE_URL="${CLEAN_CLONE_URL#https://}"
+
         git config --global user.name "Forgejo Actions Bot"
         git config --global user.email "forgejo-actions@localhost"
 
-        CLONE_URL_WITH_TOKEN="http://oauth2:${GIT_TOKEN}@${CLONE_URL}"
-
+        CLONE_URL_WITH_TOKEN="http://oauth2:${GIT_TOKEN}@${CLEAN_CLONE_URL}"
         git clone "$CLONE_URL_WITH_TOKEN" kluster
         cd kluster
 
-        # Convert comma-separated inputs into Bash arrays.
+        # Strip credentials from origin so they are not persisted in .git/config.
+        git remote set-url origin "http://${CLEAN_CLONE_URL}"
+
         IFS=',' read -r -a MANIFEST_ARRAY <<< "$MANIFEST_PATHS"
         IFS=',' read -r -a IMAGE_YAML_ARRAY <<< "$IMAGE_YAML_PATHS"
 
@@ -86,13 +103,21 @@ runs:
         fi
 
         IMAGE_VALUE="${IMAGE_NAME}:${NEW_TAG}"
+        DIGEST_TRIMMED="$(trim "${IMAGE_DIGEST}")"
+        if [ -n "$DIGEST_TRIMMED" ]; then
+          case "$DIGEST_TRIMMED" in
+            sha256:*) ;;
+            *) DIGEST_TRIMMED="sha256:${DIGEST_TRIMMED}" ;;
+          esac
+          IMAGE_VALUE="${IMAGE_VALUE}@${DIGEST_TRIMMED}"
+        fi
         export IMAGE_VALUE
 
-        CHANGES_DETECTED=false
+        STAGED_PATHS=()
 
         for INDEX in "${!MANIFEST_ARRAY[@]}"; do
-          MANIFEST_PATH="$(echo "${MANIFEST_ARRAY[$INDEX]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-          IMAGE_YAML_PATH="$(echo "${IMAGE_YAML_ARRAY[$INDEX]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          MANIFEST_PATH="$(trim "${MANIFEST_ARRAY[$INDEX]}")"
+          IMAGE_YAML_PATH="$(trim "${IMAGE_YAML_ARRAY[$INDEX]}")"
 
           if [ -z "$MANIFEST_PATH" ] || [ -z "$IMAGE_YAML_PATH" ]; then
             echo "Error: Empty manifest path or yq path at index $INDEX"
@@ -109,12 +134,11 @@ runs:
           echo "  YAML path: $IMAGE_YAML_PATH"
           echo "  Image: $IMAGE_VALUE"
 
-          # strenv avoids problems with special characters in the image value.
           yq -i \
             "${IMAGE_YAML_PATH} = strenv(IMAGE_VALUE)" \
             "$MANIFEST_PATH"
 
-          CHANGES_DETECTED=true
+          STAGED_PATHS+=("$MANIFEST_PATH")
         done
 
         if git diff --quiet; then
@@ -124,9 +148,15 @@ runs:
 
         git diff --stat
 
-        git add -- "${MANIFEST_ARRAY[@]}"
+        mapfile -t UNIQUE_PATHS < <(printf '%s\n' "${STAGED_PATHS[@]}" | sort -u)
+        git add -- "${UNIQUE_PATHS[@]}"
 
-        git commit \
-          -m "chore(gitops): update ${IMAGE_NAME} image tag to ${NEW_TAG}"
+        if [ -n "$DIGEST_TRIMMED" ]; then
+          git commit \
+            -m "chore(gitops): update ${IMAGE_NAME} to ${NEW_TAG}@${DIGEST_TRIMMED}"
+        else
+          git commit \
+            -m "chore(gitops): update ${IMAGE_NAME} image tag to ${NEW_TAG}"
+        fi
 
-        git push origin master
+        git push "http://oauth2:${GIT_TOKEN}@${CLEAN_CLONE_URL}" HEAD:master

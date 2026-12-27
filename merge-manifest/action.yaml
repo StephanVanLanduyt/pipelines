@@ -1,5 +1,5 @@
 name: 'Merge and Push Docker Manifests'
-description: 'Creates a multi-arch Docker manifest from dynamically provided architectures and pushes it'
+description: 'Creates a multi-arch Docker manifest from dynamically provided architectures, pushes it, and outputs its digest'
 
 inputs:
   registry_host:
@@ -16,38 +16,113 @@ inputs:
   registry_token:
     required: true
 
+outputs:
+  digest:
+    description: 'OCI/Docker manifest-list digest (sha256:...) of the pushed multi-arch image'
+    value: ${{ steps.merge_push.outputs.digest }}
+
 runs:
   using: "composite"
   steps:
-    - name: Install Docker CLI
+    - name: Install Docker CLI, curl, and jq
       shell: bash
       run: |
-        apt-get update && apt-get install -y ca-certificates curl
+        set -euo pipefail
+
+        apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg jq
         curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
         echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian bullseye stable" > /etc/apt/sources.list.d/docker.list
-        apt-get update && apt-get install -y docker-ce-cli
+        apt-get update && apt-get install -y --no-install-recommends docker-ce-cli
 
     - name: Merge and Push Manifests
+      id: merge_push
       shell: bash
       env:
         DOCKER_CLI_EXPERIMENTAL: enabled
+        REGISTRY_HOST: ${{ inputs.registry_host }}
+        IMAGE_NAME: ${{ inputs.image_name }}
+        IMAGE_TAG: ${{ inputs.image_tag }}
+        ARCHITECTURES: ${{ inputs.architectures }}
+        REGISTRY_USER: ${{ inputs.registry_username }}
+        REGISTRY_TOKEN: ${{ inputs.registry_token }}
       run: |
-        echo "Logging into ${{ inputs.registry_host }}..."
-        echo "${{ inputs.registry_token }}" | docker login "${{ inputs.registry_host }}" -u "${{ inputs.registry_username }}" --password-stdin
-        
-        IMAGE="${{ inputs.image_name }}"
-        TAG="${{ inputs.image_tag }}"
-        
-        # Dynamically build the list of source images based on the provided architectures
-        SOURCE_IMAGES=""
-        for ARCH in ${{ inputs.architectures }}; do
-          SOURCE_IMAGES="$SOURCE_IMAGES $IMAGE:$TAG-$ARCH"
+        set -euo pipefail
+
+        echo "Logging into ${REGISTRY_HOST}..."
+        echo "${REGISTRY_TOKEN}" | docker login "${REGISTRY_HOST}" -u "${REGISTRY_USER}" --password-stdin
+
+        SOURCE_IMAGES=()
+        for ARCH in ${ARCHITECTURES}; do
+          SOURCE_IMAGES+=("${IMAGE_NAME}:${IMAGE_TAG}-${ARCH}")
         done
-        
-        echo "Creating manifest for $IMAGE:$TAG"
-        docker manifest create --insecure $IMAGE:$TAG $SOURCE_IMAGES
-        docker manifest push --insecure $IMAGE:$TAG
-        
-        echo "Creating manifest for $IMAGE:latest"
-        docker manifest create --insecure $IMAGE:latest $SOURCE_IMAGES
-        docker manifest push --insecure $IMAGE:latest
+
+        echo "Creating manifest for ${IMAGE_NAME}:${IMAGE_TAG}"
+        docker manifest create --insecure "${IMAGE_NAME}:${IMAGE_TAG}" "${SOURCE_IMAGES[@]}"
+
+        PUSH_LOG="$(mktemp)"
+        trap 'rm -f "$PUSH_LOG"' EXIT
+
+        docker manifest push --insecure "${IMAGE_NAME}:${IMAGE_TAG}" | tee "$PUSH_LOG"
+
+        echo "Creating manifest for ${IMAGE_NAME}:latest"
+        docker manifest create --insecure "${IMAGE_NAME}:latest" "${SOURCE_IMAGES[@]}"
+        docker manifest push --insecure "${IMAGE_NAME}:latest"
+
+        # 1. Try extracting digest directly from docker manifest push output.
+        DIGEST="$(grep -oE 'sha256:[0-9a-f]{64}' "$PUSH_LOG" | tail -n1 || true)"
+
+        # 2. Otherwise query the registry v2 API (handling Bearer challenge if required).
+        if [ -z "$DIGEST" ]; then
+          REPO_PATH="${IMAGE_NAME#${REGISTRY_HOST}/}"
+          MANIFEST_URL="http://${REGISTRY_HOST}/v2/${REPO_PATH}/manifests/${IMAGE_TAG}"
+          ACCEPT_HEADERS=(
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+          )
+
+          HEADERS_FILE="$(mktemp)"
+          trap 'rm -f "$PUSH_LOG" "$HEADERS_FILE"' EXIT
+
+          HTTP_CODE="$(curl -sS -I -o "$HEADERS_FILE" -w '%{http_code}' -u "${REGISTRY_USER}:${REGISTRY_TOKEN}" "${ACCEPT_HEADERS[@]}" "$MANIFEST_URL" || true)"
+
+          if [ "$HTTP_CODE" = "401" ]; then
+            WWW_AUTH="$(grep -i '^www-authenticate:' "$HEADERS_FILE" | tr -d '\r' || true)"
+            REALM="$(printf '%s\n' "$WWW_AUTH" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')"
+            SERVICE="$(printf '%s\n' "$WWW_AUTH" | sed -n 's/.*service="\([^"]*\)".*/\1/p')"
+            SCOPE="$(printf '%s\n' "$WWW_AUTH" | sed -n 's/.*scope="\([^"]*\)".*/\1/p')"
+
+            if [ -n "$REALM" ]; then
+              AUTH_URL="$REALM"
+              SEP="?"
+              if [ -n "$SERVICE" ]; then
+                AUTH_URL="${AUTH_URL}${SEP}service=$(printf '%s' "$SERVICE" | jq -sRr @uri)"
+                SEP="&"
+              fi
+              if [ -n "$SCOPE" ]; then
+                AUTH_URL="${AUTH_URL}${SEP}scope=$(printf '%s' "$SCOPE" | jq -sRr @uri)"
+              fi
+
+              TOKEN="$(curl -fsSL -u "${REGISTRY_USER}:${REGISTRY_TOKEN}" "$AUTH_URL" | jq -r '.token // .access_token // empty')"
+              if [ -n "$TOKEN" ]; then
+                curl -fsSLI -H "Authorization: Bearer ${TOKEN}" "${ACCEPT_HEADERS[@]}" "$MANIFEST_URL" > "$HEADERS_FILE"
+              fi
+            fi
+          fi
+
+          DIGEST="$(
+            tr -d '\r' < "$HEADERS_FILE" \
+              | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}' \
+              | tail -n1
+          )"
+        fi
+
+        if [ -z "$DIGEST" ]; then
+          echo "Error: Failed to retrieve Docker-Content-Digest from ${MANIFEST_URL:-${IMAGE_NAME}:${IMAGE_TAG}}"
+          echo "--- Push output ---"
+          cat "$PUSH_LOG" || true
+          echo "--- Response headers ---"
+          cat "${HEADERS_FILE:-/dev/null}" || true
+          exit 1
+        fi
+
+        echo "Resolved digest: ${DIGEST}"
+        echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
